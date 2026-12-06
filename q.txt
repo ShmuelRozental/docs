@@ -1,0 +1,89 @@
+My recommendation: use the production Claude for the questions whose answers would change a POC decision. It should establish facts and take measurements, not act as a second designer. Work in short, staged rounds, with your approval between them, and bring back small derived artifacts, not raw data.
+
+## 1–2. What's still open, and what production could change
+
+The decisions still pending in the POC:
+- **Prefetch:** keep it, limit it to uncached reads, or drop it.
+- **GDAL settings:** chunk size (we tested 64 KB; production uses 512 KB) and `GDAL_INGESTED_BYTES_AT_OPEN`.
+- **Scale:** why 5 pods were slower than 1.
+- **Version:** mibox 2, or 1.1.56 with the quick wins.
+- **Diagnostics rollout settings.**
+
+Each needs at least one fact only production has:
+
+| # | Question | Decision it moves | Answer that would change the plan |
+|---|---|---|---|
+| Q1 | S3 latency per GET (p50/p95), and whether connections are reused | prefetch, chunk size, bench calibration | A p50 of a few ms with reused connections would make prefetch a net loss. Exp 4 showed little gain at 5 ms, and it costs 4–10 ms on cached tiles. It would also mean our bench S3, which opens a new connection for every GET, overstates GET cost |
+| Q2 | Real traffic: endpoint mix, zoom mix, concurrency per pod, how often frames and tiles are revisited | prefetch value, benchmark workload | Mostly revisits within one worker means prefetch is mostly overhead. A large metadata/WMS/geotiles share makes mibox 2's response differences matter more than tile speed |
+| Q3 | Where production time goes: CPU use and throttling, queueing, worker timeouts, restarts | which candidate matters | CPU-bound pods can't afford prefetch's +3–18% CPU. Queueing-bound pods mean the quick wins dominate. 1.1.56's logged latency excludes queueing; router timing logs, if kept, would show it |
+| Q4 | Why 5 pods were slower than 1 | how we scale, and scope | Cache dilution across pods would make routing affinity or a shared cache the lever, both outside the POC's current scope. Node co-location, throttling or S3 saturation would make it a deployment fix |
+| Q5 | The frame population: share with RPCL + TLM + PLT and one tile-part per resolution, main-header sizes, tile size and levels | prefetch coverage, open-time setting, sample weights | Many frames without TLM/PLT means prefetch is irrelevant for them. Many headers above 256 KB means reading 1 MB at open |
+| Q6 | The deployed configuration: env vars, versions, limits, the response cache (`use_cache`), sidecars, health checks | baselines; whether quick wins are already in | If the response cache is on, repeated tiles never reach GDAL. If Kakadu runs with its default threads, the CPU picture changes |
+| Q7 | Logging stack: Elasticsearch version, histogram support, volume limits, retention, who reads `calculate_latency` | diagnostics M2/M3 | A volume limit means lower sampling. Histogram support gives percentiles across pods |
+| Q8 | Encoder records: retries, and the policy's choice vs the actual tile size | encoding analysis | Lower impact on the POC now; cheap if the logs exist |
+
+Some data collection wouldn't change any decision, so I wouldn't ask for it:
+- **Benchmarks or load tests there:** already excluded, and the bench already gives relative answers.
+- **Full-bucket scans:** a stratified sample answers Q5.
+- **Raw logs, imagery or tiles.**
+- **Profiling or debug logging in serving pods:** libcurl's verbose output prints credentials.
+- **Per-tile decode CPU:** we measure that locally and only need one CPU calibration ratio.
+- **A review of our design or code:** it would duplicate work without the bench context.
+
+## 3–4. What it may do on its own, and what needs approval
+
+| Tier | Approval | What |
+|---|---|---|
+| A | None | Read-only, no load on the S3 path: manifests and config (never secrets; `config.json` holds S3 keys, so only `use_cache`), pod placement and restart history, existing metrics and dashboards, existing logs over bounded time windows, the encoder's code and logs. Output is summaries only |
+| B | Per batch, with a budget | Anything that reads S3 or runs inside a pod: the two pod scripts already prepared (`pod_0c2.sh`, `pod_policy_sample.sh`), `jp2probe.py latency`, a header-only survey of a stratified sample (say ≤ 200 frames, ≤ 2 MB each, off-peak, from one pod), heavy log queries |
+| C | Per item, after your review | Anything that leaves production (traces, manifests, header bytes, even anonymized), creating any resource (debug pod, job), anything that uses serving capacity |
+| D | Not in this phase | Writes, config changes, restarts, load tests, debug flags, secrets, imagery |
+
+## 5. Artifacts worth bringing back, in order
+
+1. **Anonymized request traces** for a busy and a typical period: hashed frame, endpoint, z/x/y, time offset, status, latency. This is the most valuable one, because it enables two things:
+   - replaying the traffic locally on matching sample frames;
+   - simulating per-worker caches offline for 1 vs 5 pods × 7 workers under random routing. That estimates prefetch's best-case gain against its cost on cached tiles, and tests the cache-dilution explanation for Q4, with no load test at all.
+2. **An S3 latency profile:** distribution, connection reuse, bandwidth. It calibrates the bench's injected latency and tells us whether the bench S3 must keep connections open.
+3. **A stratified frame list:** hashed key, class, dimensions, tile size, levels, layers, precincts, TLM/PLT/order, header size, file size, compression rate, encode date. Derived numbers only, no header bytes. We'd rebuild our local sample frames with production's exact encoding settings, weighted by class.
+4. **Encoder records** under the same hashed key.
+
+## 6. Who does what
+
+- **Me:**
+  - hypotheses and experiment design;
+  - code (mibox, diagnostics, bench), plus the scripts and query specs for production;
+  - interpreting the results and keeping the decision log;
+  - a living list of questions, each with an ID, why it matters, the method, the tier and the expected output format.
+- **The production Claude:**
+  - facts and measurements for listed questions, within the tiers;
+  - an inventory of what it can access, and checks of our current assumptions about production (7 workers, 512 KB chunks, TLM+PLT frames, and so on);
+  - anonymized artifacts;
+  - flagging surprises. It may propose extra investigations in a separate section, but runs only listed items.
+- **You:** approvals, relaying messages, reviewing anything that leaves production, priority calls.
+- **Avoiding duplicated work:**
+  - It gets a compact brief with our results and numbers, not this conversation, so it doesn't rediscover them.
+  - I never guess production facts; they go through the question list.
+  - Its answers go into a production-facts sheet with method, date and confidence, and I keep the key facts in memory.
+
+## 7. One prompt or iterations
+
+Iterative, in short self-contained rounds. One comprehensive prompt can't be right:
+- what's worth measuring depends on access we don't know about (log retention, metrics, S3 credentials, pod access);
+- approvals fall between steps anyway;
+- a long open brief invites over-collection.
+
+Open-ended chat would be costly too, since every exchange goes through you. The rounds:
+1. **Tier A only:** the access inventory, the configuration (Q6), the logging stack (Q7), log- and metrics-based answers to Q2 and Q3, what evidence survives for Q4, and a budgeted plan for the tier-B items. Then stop.
+2. **Tier B, after approval:** the S3 latency profile (Q1), the header survey (Q5), the two pending pod scripts. Then stop.
+3. **Tier C, after approval:** the traces and the frame list.
+4. **Targeted follow-ups.**
+
+Every round gets the same brief plus the current question list. It answers per question ID in a fixed format: answer, evidence, method, confidence, caveats, and a check that no sensitive data is included.
+
+## Before I write the prompt
+
+1. **Access:** what does it actually have (kubectl and which namespaces, logstash/Kibana, Prometheus, S3 read credentials, the encoder's code and logs)? Does it keep context between sessions?
+2. **Data leaving production:** aggregates only, anonymized traces, or derived frame lists?
+3. **Tiers and budget:** do you agree with the tiers, and with the tier-B default budget?
+4. **Focus:** are these the right decisions? Anything missing, such as a deadline or a production rollout plan?
